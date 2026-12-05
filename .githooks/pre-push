@@ -404,6 +404,15 @@ fi
 # (deletes only) audits nothing, and says so.
 if command -v etymd >/dev/null 2>&1; then
   (
+    # The audit's screener probe resolves its runner the way this hook resolves the screen:
+    # CONTENT_GATE first, then a dev-build arm that EXECUTES ./dist/cli.js out of the tree being
+    # audited, then PATH. A forwarded branch shipping that arm's marker beside an executable
+    # dist/cli.js would have the audit run the branch's own code with the pusher's permissions —
+    # so pin the probe before it runs: CONTENT_GATE is its first-priority arm, and run_gate
+    # passes it through (it scrubs only git's exported GIT_* names). The pusher's own override,
+    # if any, stays theirs.
+    CONTENT_GATE=${CONTENT_GATE:-$(command -v etymd)}
+    export CONTENT_GATE
     audit_tmp=$(mktemp -d) || exit 1
     trap 'rm -rf "$audit_tmp"' 0
     trap 'exit 1' 1 2 3 15
@@ -468,7 +477,18 @@ if command -v etymd >/dev/null 2>&1; then
             exit 1
           fi
           case ${meta%% *} in
-            (120000) ln -s -- "$(git cat-file blob "${meta##* }")" "$wt/$file" || exit 1 ;;
+            (120000)
+              # The audit writes into the audited root only under .etymd (its scan cache — with
+              # --no-ledger, the one write left). A tracked symlink on that path would carry the
+              # write through the link, onto a file outside this worktree; .etymd/cache is
+              # gitignored by etymd by design, so a link there is never legitimate — refuse
+              # the push instead of letting the audit write outside its sandbox.
+              case $file in
+                (.etymd|.etymd/*)
+                  echo "etymd audit: $file is tracked as a symlink — the audit writes under .etymd, and a link there would carry the write outside the audit worktree" >&2
+                  exit 1 ;;
+              esac
+              ln -s -- "$(git cat-file blob "${meta##* }")" "$wt/$file" || exit 1 ;;
             (*)
               git cat-file blob "${meta##* }" > "$wt/$file" || exit 1
               case ${meta%% *} in (100755) chmod +x "$wt/$file" || exit 1 ;; esac ;;
