@@ -439,6 +439,34 @@ if command -v etymd >/dev/null 2>&1; then
       exit 1
     }
     export CONTENT_GATE
+    # The audit's PATH is pinned the way its runner is. Everything above resolves from
+    # this checkout; the audit itself runs from inside the pushed tree (the cd below),
+    # and a PATH carrying a relative entry — "." or any relative directory — resolves
+    # that entry against the audited tree once there: the first lookup any child makes
+    # (env itself, a git child, the interpreter behind a shim) could find and run an
+    # executable the push delivered, with the pusher's permissions — the runner being
+    # absolute protects only the runner. Relative entries are dropped for the rest of
+    # the audit block, so every lookup after any cd names the same file it named here.
+    # A PATH left with no absolute entry at all cannot carry the audit safely — refuse
+    # rather than resolve anything inside the pushed tree.
+    path_rest=$PATH
+    safe_path=
+    while [ -n "$path_rest" ]; do
+      case $path_rest in
+        (*:*) path_one=${path_rest%%:*}; path_rest=${path_rest#*:} ;;
+        (*) path_one=$path_rest; path_rest= ;;
+      esac
+      case $path_one in
+        (/*)
+          if [ -n "$safe_path" ]; then safe_path=$safe_path:$path_one; else safe_path=$path_one; fi ;;
+      esac
+    done
+    if [ -z "$safe_path" ]; then
+      echo "✗ etymd audit: PATH carries no absolute entry — after the audit's cd into the pushed tree a relative entry would resolve inside it — refusing the push" >&2
+      exit 1
+    fi
+    PATH=$safe_path
+    export PATH
     audit_tmp=$(mktemp -d) || exit 1
     trap 'rm -rf "$audit_tmp"' 0
     trap 'exit 1' 1 2 3 15
@@ -571,6 +599,66 @@ if command -v etymd >/dev/null 2>&1; then
       if [ -n "$checkout_root" ] && [ -d "$checkout_root/node_modules" ] \
         && [ ! -e "$wt/node_modules" ] && [ ! -L "$wt/node_modules" ]; then
         ln -s "$checkout_root/node_modules" "$wt/node_modules" || :
+      fi
+      # The link checks above are lexical: they refuse an absolute target and a target
+      # whose .. climb past the root on paper, but they cannot see that a target's own
+      # components may be links. A link tracked as b/.. resolves to this root, so a
+      # second link tracked as that-name/../x passes the lexical walk while the kernel,
+      # substituting the first link, climbs above the root and lands outside; and the
+      # node_modules link just added is absolute, so a link through node_modules/..
+      # reads the checkout the audit was launched from. The audit follows links and
+      # quotes what it reads into findings that land in push output and CI logs, so
+      # once the tree is fully built — the node_modules link included — every tracked
+      # link's destination is re-validated the way the kernel resolves it: component
+      # by component, and whenever a component is itself a link, that link's target is
+      # spliced in front of the walk, exactly as the kernel substitutes links
+      # mid-path. A destination that climbs past the root, goes absolute through an
+      # intermediate link, or loops refuses the push. Links that resolve inside the
+      # commit — including multi-hop ones — keep passing.
+      rst=0
+      xargs -0 sh -c 'wt=$1; tab=$2; shift 2; for record do
+          case ${record%%"$tab"*} in (120000*) ;; (*) continue ;; esac
+          file=${record#*"$tab"}
+          target=$(readlink "$wt/$file") || exit 1
+          # Ancestors are real directories (the materialisation refused symlink
+          # ancestors), so the link directory is already physical.
+          case $file in (*/*) cur=$wt/${file%/*} ;; (*) cur=$wt ;; esac
+          rest=$target
+          hops=0
+          esc=0
+          while [ -n "$rest" ]; do
+            c=${rest%%/*}
+            case $rest in (*/*) rest=${rest#*/} ;; (*) rest= ;; esac
+            case $c in
+              (""|".") : ;;
+              ("..")
+                case $cur in
+                  ($wt/*) cur=${cur%/*} ;;
+                  (*) esc=1; break ;;
+                esac ;;
+              (*)
+                if [ -L "$cur/$c" ]; then
+                  hops=$((hops + 1))
+                  [ "$hops" -le 64 ] || { esc=1; break; }
+                  lt=$(readlink "$cur/$c") || { esc=1; break; }
+                  case $lt in
+                    ("") rest= ;;
+                    (/*) esc=1; break ;;
+                    (*) rest=$lt/$rest ;;
+                  esac
+                else
+                  cur=$cur/$c
+                fi ;;
+            esac
+          done
+          if [ "$esc" -ne 0 ]; then
+            echo "etymd audit: $file is tracked as a symlink to $target, which does not resolve inside the audited tree (it climbs past the root, traverses an absolute link such as the linked-in node_modules, or loops) — the audit reads tracked paths and would quote workstation content outside this commit into its findings" >&2
+            exit 1
+          fi
+        done' sh "$wt" "$tab" < "$audit_tmp/audit-entries" || rst=$?
+      if [ "$rst" -ne 0 ]; then
+        echo "✗ etymd audit: a tracked symlink in $(git rev-parse --short "$tip" 2>/dev/null || echo "$tip") resolves outside the audited tree — refusing the push rather than certifying bytes this gate did not read" >&2
+        exit 1
       fi
       # The audit's git children run inside the pushed tree, and this repo's own config carries
       # core.hooksPath=.githooks — RELATIVE, so inside the audit worktree it names the .githooks
